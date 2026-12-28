@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:;" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>用量页脚</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="card">
+    <header class="head">
+      <div>
+        <h1>用量同行页脚</h1>
+        <p class="sub">在回复底部时间戳同行显示本次用量、5h/周额度占比与速度</p>
+      </div>
+      <button id="toggleBtn" class="btn" type="button">加载中…</button>
+    </header>
+    <section class="grid">
+      <div class="stat"><span class="k">连接窗口</span><span id="pages" class="v">-</span></div>
+      <div class="stat"><span class="k">已挂载轮次</span><span id="count" class="v">-</span></div>
+      <div class="stat"><span class="k">最近同步</span><span id="syncAt" class="v">-</span></div>
+    </section>
+    <footer class="actions">
+      <button id="rescanBtn" class="btn secondary" type="button">立即刷新</button>
+      <span id="hint" class="hint">悬停同行数字可查看思考/回复、首字、上下文与累计明细</span>
+    </footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
