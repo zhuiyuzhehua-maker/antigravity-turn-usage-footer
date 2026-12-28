@@ -8,10 +8,12 @@
 
 ## 显示效果
 
+![对话结尾用量同行显示效果](./assets/preview.png)
+
 **同行精简文字**（直接跟在底部时间戳右侧，风格与宿主完全一致）：
 
 ```text
-14m ago  · 1.83M (入130.7k/缓1.69M/出10.8k) · 命中92.8% · 5h 1.34% · 周 0.34% · 315.5 tok/s · 3m21s
+4m ago  · 2.89M (入263.4k/缓2.61M/出8.7k) · 命中90.8% · 5h 2.19% · 周 0.55% · 256.9 tok/s · 2m39s
 ```
 
 **鼠标悬停明细卡片**：自动显示完整指标：
@@ -73,6 +75,8 @@ node scripts/inspect-turn.mjs <conversationId>
 ```text
 turn-usage-footer/
 ├── plugin.json                        # Antigravity 插件清单
+├── assets/
+│   └── preview.png                    # 实机同行显示效果截图
 ├── scripts/
 │   ├── conv-db.mjs                    # 原生对话 SQLite 只读解码（多轮分组）
 │   ├── usage-calc.mjs                 # 定价、校准、占比计算与同行文案生成
