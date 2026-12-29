@@ -33,6 +33,8 @@
 
 **对话框底栏 `/compact` 按钮**：
 
+![对话框底栏 /compact 一键压缩按钮效果](./assets/compact-preview.png)
+
 - 正常态柔和透明、`≥140k` 琥珀橙预警态、`≥200k` 珊瑚红危险态（无缓存时兜底读取原生圆环占比）。
 - 悬停查看当前上下文、历史压缩次数与运行状态。
 - 点击自动填入 `/compact` 并选中原生 `[data-mention-menu]` 命令标签（`slashCommand:compact`）后直接发送；若未自动发出则保留已生成的标签并提示回车发送，未生成标签时自动回滚清空。
@@ -86,7 +88,8 @@ node scripts/inspect-turn.mjs <conversationId>
 turn-usage-footer/
 ├── plugin.json                        # Antigravity 插件清单
 ├── assets/
-│   └── preview.png                    # 实机同行显示效果截图
+│   ├── preview.png                    # 实机同行显示效果截图
+│   └── compact-preview.png            # 对话框 /compact 压缩按钮效果截图
 ├── scripts/
 │   ├── conv-db.mjs                    # 原生对话 SQLite 只读解码（多轮分组）
 │   ├── usage-calc.mjs                 # 定价、校准、占比计算与同行文案生成
