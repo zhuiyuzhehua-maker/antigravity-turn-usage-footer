@@ -23,6 +23,15 @@ const FALLBACK_PRICING = Object.freeze({
 const MAX_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
 
+export const CONTEXT_WARN_TOKENS = 140_000;
+export const CONTEXT_DANGER_TOKENS = 200_000;
+export const CACHE_COLLAPSE_HIT_PCT = 60;
+export const CACHE_COLLAPSE_MIN_INPUT = 50_000;
+const CACHE_DROP_PREV_CTX = 40_000;
+const CACHE_DROP_STEP_INPUT = 30_000;
+const CACHE_DROP_RATIO = 0.7;
+const CACHE_TTL_GAP_SEC = 180;
+
 function readJsonSafe(filePath) {
   try {
     if (!filePath || !existsSync(filePath)) return null;
@@ -250,7 +259,17 @@ function parseIsoMs(value) {
   return Number.isFinite(ms) ? ms : null;
 }
 
-function buildTurnSummary(userStep, turnSteps, turnIndex, nowMs) {
+function isCompactionStep(step) {
+  if (!step || typeof step !== 'object') return false;
+  const t = String(step.type || '');
+  if (/COMPACT|CHECKPOINT|SUMMARY/i.test(t)) return true;
+  if (t === 'USER_INPUT' && typeof step.content === 'string' && /(?:^|\s)\/compact(?:\s|$)/i.test(step.content)) {
+    return true;
+  }
+  return false;
+}
+
+function buildTurnSummary(userStep, turnSteps, turnIndex, nowMs, tracker = null) {
   const responses = turnSteps.filter((s) => s?.type === 'PLANNER_RESPONSE');
   if (responses.length === 0) return null;
 
@@ -263,17 +282,30 @@ function buildTurnSummary(userStep, turnSteps, turnIndex, nowMs) {
   let cacheReadTokens = 0;
   let outputTokens = 0;
   let toolCallCount = 0;
+  let cacheMissEvents = 0;
+  let cacheMissWastedTokens = 0;
+  const cacheMissReasonSet = new Set();
   const perModel = {};
 
-  for (const r of responses) {
-    const inp = Math.max(0, Number(r.input_tokens || 0));
-    const cac = Math.max(0, Number(r.cache_read_tokens || 0));
-    const out = Math.max(0, Number(r.output_tokens || 0));
-    const model = String(r.model || 'unknown').trim() || 'unknown';
+  let sawCompact = isCompactionStep(userStep);
+  for (const step of turnSteps) {
+    if (isCompactionStep(step)) {
+      sawCompact = true;
+      continue;
+    }
+    if (step?.type !== 'PLANNER_RESPONSE') continue;
+
+    const inp = Math.max(0, Number(step.input_tokens || 0));
+    const cac = Math.max(0, Number(step.cache_read_tokens || 0));
+    const out = Math.max(0, Number(step.output_tokens || 0));
+    const totalCtx = inp + cac;
+    const model = String(step.model || 'unknown').trim() || 'unknown';
+    const stepMs = parseIsoMs(step.created_at);
+
     inputTokens += inp;
     cacheReadTokens += cac;
     outputTokens += out;
-    if (Array.isArray(r.tool_calls)) toolCallCount += r.tool_calls.length;
+    if (Array.isArray(step.tool_calls)) toolCallCount += step.tool_calls.length;
     if (!perModel[model]) {
       perModel[model] = { calls: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
     }
@@ -281,6 +313,33 @@ function buildTurnSummary(userStep, turnSteps, turnIndex, nowMs) {
     perModel[model].inputTokens += inp;
     perModel[model].cacheReadTokens += cac;
     perModel[model].outputTokens += out;
+
+    if (tracker && tracker.prevTotalCtx >= CACHE_DROP_PREV_CTX) {
+      const dropped = cac < tracker.prevTotalCtx * CACHE_DROP_RATIO && inp >= CACHE_DROP_STEP_INPUT;
+      const shrunk = totalCtx < tracker.prevTotalCtx * 0.65;
+      if (dropped && !sawCompact && !shrunk) {
+        const wasted = Math.max(0, inp - Math.max(0, totalCtx - tracker.prevTotalCtx));
+        if (wasted >= CACHE_DROP_STEP_INPUT) {
+          cacheMissEvents += 1;
+          cacheMissWastedTokens += wasted;
+          const gapSec = tracker.prevRespMs !== null && stepMs !== null ? (stepMs - tracker.prevRespMs) / 1000 : null;
+          if (tracker.prevModel && tracker.prevModel !== model) {
+            cacheMissReasonSet.add('切模型');
+          } else if (gapSec !== null && gapSec >= CACHE_TTL_GAP_SEC) {
+            cacheMissReasonSet.add('停顿超TTL');
+          } else {
+            cacheMissReasonSet.add('中途失效');
+          }
+        }
+      }
+    }
+
+    if (tracker) {
+      tracker.prevTotalCtx = totalCtx;
+      tracker.prevModel = model;
+      tracker.prevRespMs = stepMs;
+    }
+    sawCompact = false;
   }
 
   const userMs = parseIsoMs(userStep?.created_at);
@@ -310,6 +369,10 @@ function buildTurnSummary(userStep, turnSteps, turnIndex, nowMs) {
     wallClockSec: wallClockSec !== null && wallClockSec < 86_400 ? wallClockSec : null,
     perModel,
     lastContextTokens: Math.max(0, Number(lastResponse?.input_tokens || 0)) + Math.max(0, Number(lastResponse?.cache_read_tokens || 0)),
+    cacheMissEvents,
+    cacheMissWastedTokens,
+    cacheMissReasons: [...cacheMissReasonSet],
+    cacheMissTracked: Boolean(tracker),
   };
 }
 
@@ -328,11 +391,12 @@ export function extractAllTurns(steps, nowMs = Date.now()) {
   }
   if (userPositions.length === 0) return { turns: [], conv: null };
 
+  const tracker = { prevTotalCtx: 0, prevModel: '', prevRespMs: null };
   const turns = [];
   for (let t = 0; t < userPositions.length; t++) {
     const start = userPositions[t];
     const end = t + 1 < userPositions.length ? userPositions[t + 1] : steps.length;
-    const summary = buildTurnSummary(steps[start], steps.slice(start + 1, end), t, nowMs);
+    const summary = buildTurnSummary(steps[start], steps.slice(start + 1, end), t, nowMs, tracker);
     if (summary) turns.push(summary);
   }
 
@@ -460,6 +524,57 @@ export function computeTurnQuotaUsage(turn, { pricingModels, quotaRates, liveQuo
   const maxContextTokens = dbTurn?.maxContextTokens || dbTelemetry?.maxContextTokens || 0;
   const contextPct = maxContextTokens > 0 && contextTokens > 0 ? Math.min(100, (contextTokens / maxContextTokens) * 100) : null;
 
+  let contextAlert = null;
+  if (contextTokens >= CONTEXT_DANGER_TOKENS) {
+    contextAlert = {
+      level: 'danger',
+      threshold: CONTEXT_DANGER_TOKENS,
+      tokens: contextTokens,
+      shortText: `上下文${fmtTok(contextTokens)} 建议换窗`,
+      advice: '已超 200k 高危线，建议开新会话',
+    };
+  } else if (contextTokens >= CONTEXT_WARN_TOKENS) {
+    contextAlert = {
+      level: 'warn',
+      threshold: CONTEXT_WARN_TOKENS,
+      tokens: contextTokens,
+      shortText: `上下文${fmtTok(contextTokens)} 建议压缩`,
+      advice: '已达 140k 预警线，建议 /compact 或开新窗',
+    };
+  }
+
+  const cacheMissEvents = Math.max(0, Number(turn.cacheMissEvents || 0));
+  const cacheMissWastedTokens = Math.max(0, Number(turn.cacheMissWastedTokens || 0));
+  const cacheMissReasons = Array.isArray(turn.cacheMissReasons) ? turn.cacheMissReasons : [];
+  let cacheAlert = null;
+  if (cacheMissEvents > 0 && cacheMissWastedTokens >= CACHE_DROP_STEP_INPUT) {
+    const lowHit = cacheHitPct !== null && cacheHitPct < CACHE_COLLAPSE_HIT_PCT;
+    const level = cacheMissWastedTokens >= 100_000 || lowHit ? 'danger' : 'warn';
+    cacheAlert = {
+      level,
+      kind: 'step-drop',
+      events: cacheMissEvents,
+      wastedTokens: cacheMissWastedTokens,
+      reasons: cacheMissReasons,
+      badge: lowHit ? '雪崩!' : `重读${fmtTok(cacheMissWastedTokens)}!`,
+    };
+  } else if (
+    !turn.cacheMissTracked &&
+    (turn.turnIndex ?? 0) > 0 &&
+    cacheHitPct !== null &&
+    cacheHitPct < CACHE_COLLAPSE_HIT_PCT &&
+    turn.inputTokens >= CACHE_COLLAPSE_MIN_INPUT
+  ) {
+    cacheAlert = {
+      level: 'danger',
+      kind: 'low-hit',
+      events: 1,
+      wastedTokens: turn.inputTokens,
+      reasons: ['命中偏低'],
+      badge: '雪崩!',
+    };
+  }
+
   return {
     turnIndex: turn.turnIndex ?? 0,
     userCreatedSec: turn.userCreatedSec ?? null,
@@ -474,6 +589,11 @@ export function computeTurnQuotaUsage(turn, { pricingModels, quotaRates, liveQuo
     replyTokens: dbTurn?.replyTokens ?? null,
     totalTokens: turn.totalTokens,
     cacheHitPct,
+    cacheMissEvents,
+    cacheMissWastedTokens,
+    cacheMissReasons,
+    contextAlert,
+    cacheAlert,
     wallClockSec: turn.wallClockSec ?? null,
     totalStreamSec: dbTurn?.totalStreamSec ?? null,
     avgTps: dbTurn?.avgTps ?? null,
@@ -530,30 +650,65 @@ function fmtDur(sec) {
 }
 
 /**
- * 生成与 Antigravity 底部 `1m ago` 完全同字号同色同行的超精简单行文本 + 悬浮详情表格。
+ * 生成与 Antigravity 底部 `1m ago` 完全同字号同色同行的超精简单行文本 + 结构化高亮片段 + 悬浮详情表格。
  */
 export function formatInlineFooterData(usage) {
   if (!usage) return null;
 
-  const bits = [
-    `${fmtTok(usage.totalTokens)} (入${fmtTok(usage.inputTokens)}/缓${fmtTok(usage.cacheReadTokens)}/出${fmtTok(usage.outputTokens)})`,
+  const partItems = [
+    {
+      text: `${fmtTok(usage.totalTokens)} (入${fmtTok(usage.inputTokens)}/缓${fmtTok(usage.cacheReadTokens)}/出${fmtTok(usage.outputTokens)})`,
+      tone: 'muted',
+    },
   ];
 
   if (usage.cacheHitPct !== null) {
-    bits.push(`命中${usage.cacheHitPct.toFixed(1)}%`);
+    if (usage.cacheAlert) {
+      partItems.push({
+        text: `命中${usage.cacheHitPct.toFixed(1)}%(${usage.cacheAlert.badge})`,
+        tone: usage.cacheAlert.level,
+      });
+    } else {
+      partItems.push({ text: `命中${usage.cacheHitPct.toFixed(1)}%`, tone: 'muted' });
+    }
   }
 
   if (usage.priced && (usage.pct5h !== null || usage.pctWeekly !== null)) {
     const q = [];
     if (usage.pct5h !== null) q.push(`5h ${fmtPct(usage.pct5h)}`);
     if (usage.pctWeekly !== null) q.push(`周 ${fmtPct(usage.pctWeekly)}`);
-    bits.push(q.join(' · '));
+    partItems.push({ text: q.join(' · '), tone: 'muted' });
   } else if (usage.priced) {
-    bits.push(`≈ $${usage.totalCostUsd.toFixed(3)}`);
+    partItems.push({ text: `≈ $${usage.totalCostUsd.toFixed(3)}`, tone: 'muted' });
   }
 
-  if (usage.avgTps !== null) bits.push(`${usage.avgTps.toFixed(1)} tok/s`);
-  if (usage.wallClockSec !== null) bits.push(fmtDur(usage.wallClockSec));
+  if (usage.avgTps !== null) partItems.push({ text: `${usage.avgTps.toFixed(1)} tok/s`, tone: 'muted' });
+  if (usage.wallClockSec !== null) partItems.push({ text: fmtDur(usage.wallClockSec), tone: 'muted' });
+
+  if (usage.contextAlert) {
+    partItems.push({
+      text: usage.contextAlert.shortText,
+      tone: usage.contextAlert.level,
+    });
+  }
+
+  // 合并相邻同 tone 片段，减少 DOM 子节点数量
+  const segments = [];
+  const pushSeg = (text, tone = 'muted') => {
+    if (!text) return;
+    const prev = segments[segments.length - 1];
+    if (prev && prev.tone === tone) {
+      prev.text += text;
+    } else {
+      segments.push({ text, tone });
+    }
+  };
+  pushSeg('· ', 'muted');
+  for (let i = 0; i < partItems.length; i++) {
+    if (i > 0) pushSeg(' · ', 'muted');
+    pushSeg(partItems[i].text, partItems[i].tone);
+  }
+  const fullText = segments.map((s) => s.text).join('');
 
   const outDetail =
     usage.thinkingTokens !== null && usage.replyTokens !== null && (usage.thinkingTokens > 0 || usage.replyTokens > 0)
@@ -562,9 +717,20 @@ export function formatInlineFooterData(usage) {
   const hitDetail = usage.cacheHitPct !== null ? ` (命中 ${usage.cacheHitPct.toFixed(1)}%)` : '';
   const rows = [
     ['本次用量', `${fmtTok(usage.totalTokens)} tokens${usage.priced ? ` (≈ $${usage.totalCostUsd.toFixed(3)})` : ''}`],
-    ['输入 / 缓存', `${fmtTok(usage.inputTokens)} / ${fmtTok(usage.cacheReadTokens)}${hitDetail}`],
+    usage.cacheAlert
+      ? ['输入 / 缓存', `${fmtTok(usage.inputTokens)} / ${fmtTok(usage.cacheReadTokens)}${hitDetail}`, usage.cacheAlert.level]
+      : ['输入 / 缓存', `${fmtTok(usage.inputTokens)} / ${fmtTok(usage.cacheReadTokens)}${hitDetail}`],
     ['输出', outDetail],
   ];
+
+  if (usage.cacheAlert) {
+    const reasonText = usage.cacheAlert.reasons?.length ? ` · ${usage.cacheAlert.reasons.join('/')}` : '';
+    const detail =
+      usage.cacheAlert.kind === 'step-drop'
+        ? `触发 ${usage.cacheAlert.events} 次 · 重读约 ${fmtTok(usage.cacheAlert.wastedTokens)} 全价输入${reasonText}`
+        : `命中率过低 · 本轮全价输入 ${fmtTok(usage.inputTokens)}（防停顿超5分/中途切模型）`;
+    rows.push(['缓存雪崩', detail, usage.cacheAlert.level]);
+  }
 
   if (usage.priced && (usage.pct5h !== null || usage.pctWeekly !== null)) {
     rows.push(['额度占比', `5h ${fmtPct(usage.pct5h)} · 周 ${fmtPct(usage.pctWeekly)}`]);
@@ -583,10 +749,17 @@ export function formatInlineFooterData(usage) {
   rows.push(['执行', callParts.join(' · ')]);
 
   if (usage.contextTokens > 0) {
-    const ctx = usage.maxContextTokens > 0
+    const ctxBase = usage.maxContextTokens > 0
       ? `${fmtTok(usage.contextTokens)} / ${fmtTok(usage.maxContextTokens)}${usage.contextPct !== null ? ` (${usage.contextPct.toFixed(1)}%)` : ''}`
       : fmtTok(usage.contextTokens);
-    rows.push(['上下文', usage.compactions > 0 ? `${ctx} · 压缩 ${usage.compactions} 次` : ctx]);
+    const ctxParts = [ctxBase];
+    if (usage.compactions > 0) ctxParts.push(`压缩 ${usage.compactions} 次`);
+    if (usage.contextAlert) ctxParts.push(usage.contextAlert.advice);
+    rows.push(
+      usage.contextAlert
+        ? ['上下文', ctxParts.join(' · '), usage.contextAlert.level]
+        : ['上下文', ctxParts.join(' · ')]
+    );
   }
 
   if (usage.conv && usage.conv.totalTokens > usage.totalTokens) {
@@ -608,7 +781,12 @@ export function formatInlineFooterData(usage) {
   }
 
   return {
-    text: `· ${bits.join(' · ')}`,
+    text: fullText,
+    segments,
+    alerts: {
+      context: usage.contextAlert,
+      cache: usage.cacheAlert,
+    },
     tooltipRows: rows,
     firstResponseSec: usage.firstResponseSec,
     lastResponseSec: usage.lastResponseSec,

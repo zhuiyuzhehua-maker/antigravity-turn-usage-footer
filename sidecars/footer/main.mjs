@@ -35,21 +35,27 @@ function isSafeLoopbackRequest(req) {
   return true;
 }
 
-function readSavedEnabled() {
+function readSavedSettings() {
   try {
-    if (!SETTINGS_PATH || !existsSync(SETTINGS_PATH)) return true;
+    if (!SETTINGS_PATH || !existsSync(SETTINGS_PATH)) return { enabled: true, compactEnabled: true };
     const raw = JSON.parse(readFileSync(SETTINGS_PATH, 'utf8'));
-    return typeof raw?.enabled === 'boolean' ? raw.enabled : true;
+    return {
+      enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : true,
+      compactEnabled: typeof raw?.compactEnabled === 'boolean' ? raw.compactEnabled : true,
+    };
   } catch {
-    return true;
+    return { enabled: true, compactEnabled: true };
   }
 }
 
-function saveEnabled(enabled) {
+function saveSettings(next) {
   try {
     if (!SETTINGS_PATH) return;
     mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true });
-    writeFileSync(SETTINGS_PATH, JSON.stringify({ enabled: Boolean(enabled) }), 'utf8');
+    writeFileSync(SETTINGS_PATH, JSON.stringify({
+      enabled: Boolean(next?.enabled),
+      compactEnabled: Boolean(next?.compactEnabled),
+    }), 'utf8');
   } catch {}
 }
 
@@ -67,8 +73,12 @@ async function readWebFile(fileName) {
 
 const turnStore = createTurnStore();
 const injector = createFooterInjector({ turnStore });
-if (!readSavedEnabled()) {
+const savedSettings = readSavedSettings();
+if (!savedSettings.enabled) {
   void injector.setEnabled(false);
+}
+if (!savedSettings.compactEnabled) {
+  void injector.setCompactEnabled(false);
 }
 injector.start();
 
@@ -97,8 +107,16 @@ app.api('/api/status', async (_data, req) => {
 app.api('/api/toggle', async (data, req) => {
   if (!isSafeLoopbackRequest(req)) return jsonResponse({ ok: false, error: 'Forbidden' }, 403);
   const next = typeof data?.enabled === 'boolean' ? data.enabled : !injector.isEnabled();
-  saveEnabled(next);
+  saveSettings({ enabled: next, compactEnabled: injector.isCompactEnabled() });
   const snap = await injector.setEnabled(next);
+  return jsonResponse({ ok: true, ...snap });
+}, 'POST');
+
+app.api('/api/toggle-compact', async (data, req) => {
+  if (!isSafeLoopbackRequest(req)) return jsonResponse({ ok: false, error: 'Forbidden' }, 403);
+  const next = typeof data?.compactEnabled === 'boolean' ? data.compactEnabled : !injector.isCompactEnabled();
+  saveSettings({ enabled: injector.isEnabled(), compactEnabled: next });
+  const snap = await injector.setCompactEnabled(next);
   return jsonResponse({ ok: true, ...snap });
 }, 'POST');
 

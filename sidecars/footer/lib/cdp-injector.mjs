@@ -6,7 +6,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { buildApplyExpression, buildCollectExpression, buildDisposeExpression } from './page-script.mjs';
+import {
+  buildApplyExpression,
+  buildClearFootersExpression,
+  buildCollectComposersExpression,
+  buildCollectExpression,
+  buildCompactApplyExpression,
+  buildDisposeExpression,
+} from './page-script.mjs';
 
 const LOOPBACK_WS_RE = /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\//i;
 const LOOPBACK_APP_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/|$)/i;
@@ -116,12 +123,15 @@ function evalCdp(wsUrl, expression, timeoutMs = 2500) {
 
 export function createFooterInjector({ turnStore }) {
   let enabled = true;
+  let compactEnabled = true;
   let timer = null;
   let syncing = false;
   let lastStatus = {
     enabled: true,
+    compactEnabled: true,
     connectedPages: 0,
     renderedCount: 0,
+    compactCount: 0,
     lastSyncAt: null,
     lastError: '',
   };
@@ -147,24 +157,56 @@ export function createFooterInjector({ turnStore }) {
     syncing = true;
     try {
       const targets = await findTargets();
-      if (!enabled) {
+      if (!enabled && !compactEnabled) {
         for (const t of targets) {
           try { await evalCdp(t.webSocketDebuggerUrl, buildDisposeExpression()); } catch {}
         }
-        lastStatus = { enabled: false, connectedPages: targets.length, renderedCount: 0, lastSyncAt: new Date().toISOString(), lastError: '' };
+        lastStatus = {
+          enabled: false,
+          compactEnabled: false,
+          connectedPages: targets.length,
+          renderedCount: 0,
+          compactCount: 0,
+          lastSyncAt: new Date().toISOString(),
+          lastError: '',
+        };
         return { ...lastStatus };
       }
 
       let rendered = 0;
+      let compactCount = 0;
       const collectExpr = buildCollectExpression();
       for (const t of targets) {
         try {
           const toolbars = await evalCdp(t.webSocketDebuggerUrl, collectExpr);
-          if (!Array.isArray(toolbars) || toolbars.length === 0) continue;
-          const updates = turnStore.resolveUpdates(toolbars);
-          if (updates.length > 0) {
-            const count = await evalCdp(t.webSocketDebuggerUrl, buildApplyExpression(updates));
-            rendered += Number(count || 0);
+          if (enabled) {
+            if (Array.isArray(toolbars) && toolbars.length > 0) {
+              const updates = turnStore.resolveUpdates(toolbars);
+              if (updates.length > 0) {
+                const count = await evalCdp(t.webSocketDebuggerUrl, buildApplyExpression(updates));
+                rendered += Number(count || 0);
+              }
+            }
+          } else {
+            await evalCdp(t.webSocketDebuggerUrl, buildClearFootersExpression());
+          }
+
+          if (compactEnabled) {
+            const cids = await evalCdp(t.webSocketDebuggerUrl, buildCollectComposersExpression());
+            const statesByCid = {};
+            if (Array.isArray(cids)) {
+              for (const cid of cids) {
+                if (typeof cid !== 'string' || !cid) continue;
+                const st = typeof turnStore.getLatestContextState === 'function'
+                  ? turnStore.getLatestContextState(cid)
+                  : null;
+                if (st) statesByCid[cid] = st;
+              }
+            }
+            const mounted = await evalCdp(t.webSocketDebuggerUrl, buildCompactApplyExpression(true, statesByCid));
+            compactCount += Number(mounted || 0);
+          } else {
+            await evalCdp(t.webSocketDebuggerUrl, buildCompactApplyExpression(false, {}));
           }
         } catch {
           // 单窗口异常不影响其它窗口
@@ -172,9 +214,11 @@ export function createFooterInjector({ turnStore }) {
       }
 
       lastStatus = {
-        enabled: true,
+        enabled,
+        compactEnabled,
         connectedPages: targets.length,
         renderedCount: rendered,
+        compactCount,
         lastSyncAt: new Date().toISOString(),
         lastError: '',
       };
@@ -189,6 +233,11 @@ export function createFooterInjector({ turnStore }) {
 
   async function setEnabled(next) {
     enabled = Boolean(next);
+    return syncOnce();
+  }
+
+  async function setCompactEnabled(next) {
+    compactEnabled = Boolean(next);
     return syncOnce();
   }
 
@@ -207,6 +256,7 @@ export function createFooterInjector({ turnStore }) {
       timer = null;
     }
     enabled = false;
+    compactEnabled = false;
     await syncOnce();
   }
 
@@ -215,7 +265,9 @@ export function createFooterInjector({ turnStore }) {
     dispose,
     syncOnce,
     setEnabled,
+    setCompactEnabled,
     isEnabled: () => enabled,
+    isCompactEnabled: () => compactEnabled,
     getStatus: () => ({ ...lastStatus }),
   };
 }

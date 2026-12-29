@@ -18,8 +18,15 @@ import {
   normalizePricingCatalog,
 } from '../scripts/usage-calc.mjs';
 import { readConversationDbAllTurns } from '../scripts/conv-db.mjs';
-import { matchTurnForToolbar } from '../sidecars/footer/lib/turn-store.mjs';
-import { buildCollectExpression, buildApplyExpression, buildDisposeExpression } from '../sidecars/footer/lib/page-script.mjs';
+import { createTurnStore, matchTurnForToolbar } from '../sidecars/footer/lib/turn-store.mjs';
+import {
+  buildApplyExpression,
+  buildClearFootersExpression,
+  buildCollectComposersExpression,
+  buildCollectExpression,
+  buildCompactApplyExpression,
+  buildDisposeExpression,
+} from '../sidecars/footer/lib/page-script.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -241,14 +248,176 @@ try {
     assert.ok(keys.includes('速度 / 首字'));
     assert.ok(keys.includes('上下文'));
     assert.ok(keys.includes('当前剩余'));
+    assert.equal(inline.alerts.context, null);
+    assert.equal(inline.alerts.cache, null);
+    assert.equal(inline.segments.map((s) => s.text).join(''), inline.text);
+  });
+
+  test('140k/200k 上下文分级预警与文案高亮片段', () => {
+    const { models } = loadPricingModels({ env, nowMs });
+    const rates = loadQuotaRates({ env });
+    const baseTurn = {
+      turnIndex: 2,
+      calls: 2,
+      toolCallCount: 1,
+      inputTokens: 8000,
+      cacheReadTokens: 280000,
+      outputTokens: 1200,
+      totalTokens: 289200,
+      wallClockSec: 20,
+      perModel: { 'gemini-helium-high': { calls: 2, inputTokens: 8000, cacheReadTokens: 280000, outputTokens: 1200 } },
+    };
+
+    // 139.9k 不触发预警
+    const uSafe = computeTurnQuotaUsage(baseTurn, {
+      pricingModels: models,
+      quotaRates: rates,
+      dbTurnOverride: { latestContextTokens: 139_900, maxContextTokens: 512_000 },
+    });
+    assert.equal(uSafe.contextAlert, null);
+    assert.equal(formatInlineFooterData(uSafe).text.includes('上下文'), false);
+
+    // 152.3k 触发 warn
+    const uWarn = computeTurnQuotaUsage(baseTurn, {
+      pricingModels: models,
+      quotaRates: rates,
+      dbTurnOverride: { latestContextTokens: 152_300, maxContextTokens: 512_000 },
+    });
+    assert.equal(uWarn.contextAlert?.level, 'warn');
+    const inlineWarn = formatInlineFooterData(uWarn);
+    assert.equal(inlineWarn.segments.map((s) => s.text).join(''), inlineWarn.text);
+    assert.ok(inlineWarn.segments.some((s) => s.tone === 'warn' && s.text === '上下文152.3k 建议压缩'));
+    const warnCtxRow = inlineWarn.tooltipRows.find((r) => r[0] === '上下文');
+    assert.equal(warnCtxRow?.[2], 'warn');
+    assert.ok(warnCtxRow?.[1].includes('140k'));
+
+    // 215.4k 触发 danger
+    const uDanger = computeTurnQuotaUsage(baseTurn, {
+      pricingModels: models,
+      quotaRates: rates,
+      dbTurnOverride: { latestContextTokens: 215_400, maxContextTokens: 512_000 },
+    });
+    assert.equal(uDanger.contextAlert?.level, 'danger');
+    const inlineDanger = formatInlineFooterData(uDanger);
+    assert.equal(inlineDanger.segments.map((s) => s.text).join(''), inlineDanger.text);
+    assert.ok(inlineDanger.segments.some((s) => s.tone === 'danger' && s.text === '上下文215.4k 建议换窗'));
+    const dangerCtxRow = inlineDanger.tooltipRows.find((r) => r[0] === '上下文');
+    assert.equal(dangerCtxRow?.[2], 'danger');
+    assert.ok(dangerCtxRow?.[1].includes('200k'));
+  });
+
+  test('缓存雪崩精准识别（步级雪崩、整轮兜底）与冷启动/压缩防误报', () => {
+    const { models } = loadPricingModels({ env, nowMs });
+    const rates = loadQuotaRates({ env });
+
+    const steps = [
+      // Turn 0: 首轮多步正常热身（冷启动 25k + 读文件 25k + 收尾 5k，缓存一步未掉，平均命中 57.6%）-> 绝不误报
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-27T05:00:00Z', content: '你好' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:00:05Z', model: 'gemini-helium-high', input_tokens: 25_000, cache_read_tokens: 0, output_tokens: 500, tool_calls: [{ name: 'read_file' }] },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:00:10Z', model: 'gemini-helium-high', input_tokens: 25_000, cache_read_tokens: 25_000, output_tokens: 600, tool_calls: [{ name: 'read_file' }] },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:00:15Z', model: 'gemini-helium-high', input_tokens: 5_000, cache_read_tokens: 50_000, output_tokens: 400 },
+      // Turn 1: 正常热身到 180k
+      { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-27T05:01:00Z', content: '读代码' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:01:10Z', model: 'gemini-helium-high', input_tokens: 125_000, cache_read_tokens: 55_000, output_tokens: 1000 },
+      // Turn 2: 停顿 10 分钟导致 180k 全量缓存失效（随后又跟 1 步高命中，整轮命中仍>50% 但步级必须抓到）
+      { step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-27T05:11:30Z', content: '继续' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:11:40Z', model: 'gemini-helium-high', input_tokens: 182_000, cache_read_tokens: 0, output_tokens: 800, tool_calls: [{ name: 'read_file' }] },
+      { step_index: 8, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:11:50Z', model: 'gemini-helium-high', input_tokens: 4_000, cache_read_tokens: 182_000, output_tokens: 800 },
+      // Turn 3: 中途切模型导致 186k 缓存失效
+      { step_index: 9, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-27T05:12:00Z', content: '换模型继续' },
+      { step_index: 10, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:12:10Z', model: 'gemini-4-neon-medium', input_tokens: 188_000, cache_read_tokens: 0, output_tokens: 900 },
+      // Turn 4: /compact 正常压缩回 12k -> 绝不误报
+      { step_index: 11, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-27T05:13:00Z', content: '/compact' },
+      { step_index: 12, type: 'PLANNER_RESPONSE', created_at: '2026-12-27T05:13:08Z', model: 'gemini-4-neon-medium', input_tokens: 12_000, cache_read_tokens: 0, output_tokens: 400 },
+    ];
+
+    const { turns } = extractAllTurns(steps, nowMs);
+    assert.equal(turns.length, 5);
+
+    // Turn 0 冷启动无告警
+    const u0 = computeTurnQuotaUsage(turns[0], { pricingModels: models, quotaRates: rates });
+    assert.equal(u0.cacheAlert, null);
+
+    // Turn 2 停顿超 TTL 触发步级雪崩
+    const u2 = computeTurnQuotaUsage(turns[2], { pricingModels: models, quotaRates: rates });
+    assert.equal(u2.cacheMissEvents, 1);
+    assert.ok(u2.cacheMissWastedTokens >= 180_000);
+    assert.deepEqual(u2.cacheMissReasons, ['停顿超TTL']);
+    assert.equal(u2.cacheAlert?.level, 'danger');
+    const inline2 = formatInlineFooterData(u2);
+    assert.equal(inline2.segments.map((s) => s.text).join(''), inline2.text);
+    assert.ok(inline2.segments.some((s) => s.tone === 'danger' && s.text.includes('雪崩!')));
+    const collapseRow2 = inline2.tooltipRows.find((r) => r[0] === '缓存雪崩');
+    assert.equal(collapseRow2?.[2], 'danger');
+    assert.ok(collapseRow2?.[1].includes('停顿超TTL'));
+
+    // Turn 3 切模型触发雪崩
+    const u3 = computeTurnQuotaUsage(turns[3], { pricingModels: models, quotaRates: rates });
+    assert.deepEqual(u3.cacheMissReasons, ['切模型']);
+    assert.equal(u3.cacheAlert?.level, 'danger');
+
+    // Turn 4 正常 /compact 不误报
+    const u4 = computeTurnQuotaUsage(turns[4], { pricingModels: models, quotaRates: rates });
+    assert.equal(u4.cacheAlert, null);
+
+    // 聚合兜底：无步级信息但非首轮低命中 + 高未缓存输入
+    const uFallback = computeTurnQuotaUsage(
+      {
+        turnIndex: 3,
+        calls: 2,
+        inputTokens: 90_000,
+        cacheReadTokens: 60_000,
+        outputTokens: 1000,
+        totalTokens: 151_000,
+        perModel: { 'gemini-helium-high': { calls: 2, inputTokens: 90_000, cacheReadTokens: 60_000, outputTokens: 1000 } },
+      },
+      { pricingModels: models, quotaRates: rates }
+    );
+    assert.equal(uFallback.cacheAlert?.kind, 'low-hit');
+    assert.equal(uFallback.cacheAlert?.level, 'danger');
+  });
+
+  test('turn-store 返回最新上下文水位供 /compact 按钮联动预警', () => {
+    const store = createTurnStore({ homeDir: tempRoot, env });
+    const cid = 'conv-compact-01';
+    const logDir = join(fakeGemini, 'antigravity', 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-29T05:00:00Z', content: 'hi' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T05:00:05Z', model: 'gemini-helium-high', input_tokens: 160_000, cache_read_tokens: 0, output_tokens: 500 }),
+      ].join('\n'),
+      'utf8'
+    );
+    const st = store.getLatestContextState(cid, nowMs);
+    assert.ok(st);
+    assert.equal(st.contextTokens, 160_000);
+    assert.equal(st.alertLevel, 'warn');
+    assert.ok(st.alertAdvice.includes('140k'));
+    assert.equal(store.getLatestContextState('bad id!', nowMs), null);
   });
 
   test('注入脚本安全红线：零 innerHTML 且语法合法', () => {
-    const scripts = [buildCollectExpression(), buildApplyExpression([]), buildDisposeExpression()];
+    const scripts = [
+      buildCollectExpression(),
+      buildCollectComposersExpression(),
+      buildCompactApplyExpression(true, { 'abc-12345678': { contextTokens: 152_000, maxContextTokens: 512_000, contextPct: 29.7, alertLevel: 'warn', compactions: 1 } }),
+      buildCompactApplyExpression(false, {}),
+      buildClearFootersExpression(),
+      buildApplyExpression([]),
+      buildDisposeExpression(),
+    ];
     for (const s of scripts) {
       assert.equal(/innerHTML|outerHTML|document\.write/i.test(s), false, '禁止 innerHTML 等危险 DOM 写入');
       assert.doesNotThrow(() => new Function(s));
     }
+    const collectSrc = scripts[0];
+    assert.ok(collectSrc.includes('overflow-wrap: anywhere'), '悬浮详情需支持自动换行防止溢出');
+    assert.ok(collectSrc.includes('box-sizing: border-box'), '悬浮详情需启用 border-box 避免宽度溢出');
+    assert.ok(collectSrc.includes('[data-mention-menu]'), 'slash 命令菜单需匹配原生 data-mention-menu');
+    assert.ok(collectSrc.includes('rowTarget'), '点击需命中内部绑定 onClickCapture 的行元素');
+    assert.ok(collectSrc.includes('data-uri^="slashCommand:'), '命令标签检测需匹配原生 data-uri="slashCommand:*"');
   });
 
   console.log(`\nSUMMARY: ${passed}/${passed} passed, 0 failed`);

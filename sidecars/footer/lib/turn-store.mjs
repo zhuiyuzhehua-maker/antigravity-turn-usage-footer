@@ -109,6 +109,7 @@ export function createTurnStore({ homeDir = homedir(), env = process.env } = {})
     const dbAll = dbPath ? readConversationDbAllTurns(dbPath) : null;
 
     const items = [];
+    let latestContext = null;
     for (const turn of turns) {
       const dbTurn = dbAll?.turns?.find((d) => d.turnIndex === turn.turnIndex) ?? null;
       const usage = computeTurnQuotaUsage(turn, {
@@ -119,16 +120,53 @@ export function createTurnStore({ homeDir = homedir(), env = process.env } = {})
         dbTurnOverride: dbTurn,
         convOverride: conv,
       });
+      if (usage.contextTokens > 0 || usage.maxContextTokens > 0) {
+        latestContext = {
+          contextTokens: usage.contextTokens,
+          maxContextTokens: usage.maxContextTokens,
+          contextPct: usage.contextPct,
+          alertLevel: usage.contextAlert?.level || '',
+          alertAdvice: usage.contextAlert?.advice || '',
+          compactions: usage.compactions || 0,
+        };
+      }
       const inline = formatInlineFooterData(usage);
       if (inline) items.push(inline);
+    }
+
+    if (!latestContext && dbAll && (dbAll.latestContextTokens > 0 || dbAll.maxContextTokens > 0)) {
+      const ct = dbAll.latestContextTokens || 0;
+      const mt = dbAll.maxContextTokens || 0;
+      const pct = mt > 0 && ct > 0 ? Math.min(100, (ct / mt) * 100) : null;
+      const alertLevel = ct >= 200_000 ? 'danger' : ct >= 140_000 ? 'warn' : '';
+      latestContext = {
+        contextTokens: ct,
+        maxContextTokens: mt,
+        contextPct: pct,
+        alertLevel,
+        alertAdvice: alertLevel === 'danger'
+          ? '已达 200k 预警线，强烈建议压缩或开新窗'
+          : alertLevel === 'warn'
+            ? '已达 140k 预警线，建议 /compact 或开新窗'
+            : '',
+        compactions: dbAll.compactions || 0,
+      };
     }
 
     if (convCache.size >= MAX_CONV_CACHE) {
       const oldestKey = convCache.keys().next().value;
       if (oldestKey !== undefined) convCache.delete(oldestKey);
     }
-    convCache.set(id, { sig, items });
+    convCache.set(id, { sig, items, latestContext });
     return items;
+  }
+
+  function getLatestContextState(cascadeId, nowMs = Date.now()) {
+    const id = String(cascadeId || '').trim();
+    if (!SAFE_ID_RE.test(id)) return null;
+    getTurnsForConversation(id, nowMs);
+    const hit = convCache.get(id);
+    return hit?.latestContext ?? null;
   }
 
   function resolveUpdates(toolbars, nowMs = Date.now()) {
@@ -147,11 +185,12 @@ export function createTurnStore({ homeDir = homedir(), env = process.env } = {})
       updates.push({
         key: tb.key,
         text: matched.text,
+        segments: matched.segments,
         tooltipRows: matched.tooltipRows,
       });
     }
     return updates;
   }
 
-  return { getTurnsForConversation, resolveUpdates, clearCache: () => convCache.clear() };
+  return { getTurnsForConversation, getLatestContextState, resolveUpdates, clearCache: () => convCache.clear() };
 }
