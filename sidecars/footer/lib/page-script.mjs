@@ -5,7 +5,7 @@
  */
 
 export const RUNTIME_GLOBAL = '__tufInlineFooterRuntime__';
-export const RUNTIME_VERSION = 5;
+export const RUNTIME_VERSION = 6;
 export const STYLE_ID = 'tuf-inline-footer-style';
 export const TOOLTIP_ID = 'tuf-inline-footer-tooltip';
 export const COMPACT_ATTR = 'data-tuf-compact-btn';
@@ -79,6 +79,10 @@ const RUNTIME_CSS = `
   [data-tuf-inline] .tuf-tone-danger {
     color: #ef4444;
     font-weight: 600;
+  }
+  [data-tuf-inline] .tuf-tone-ok {
+    color: #34d399;
+    font-weight: 500;
   }
   .agy-composer-footer > [${COMPACT_ATTR}] {
     flex: 0 0 auto;
@@ -398,6 +402,19 @@ export function buildCollectExpression() {
           const nativePct = footer ? readNativeCtxPct(footer) : null;
           const running = footer ? isComposerRunning(footer) : false;
           const rows = [['命令', '/compact（压缩上下文）']];
+          if (st?.compacted) {
+            rows.push(['状态', '已完成压缩，待下轮重算', 'ok']);
+            if (st.preCompactTokens > 0) {
+              const prePct = Number.isFinite(st.preCompactPct) ? st.preCompactPct : null;
+              const preBase = st.maxContextTokens > 0
+                ? fmtTok(st.preCompactTokens) + ' / ' + fmtTok(st.maxContextTokens) + (prePct !== null ? ' (' + prePct.toFixed(1) + '%)' : '')
+                : fmtTok(st.preCompactTokens);
+              rows.push(['压缩前', preBase]);
+            }
+            if (st.compactions > 0) rows.push(['历史压缩', st.compactions + ' 次']);
+            rows.push(['说明', running ? '正在生成回复，完成后显示最新上下文' : '下次发消息后自动重新测算最新上下文']);
+            return rows;
+          }
           if (st && st.contextTokens > 0) {
             const pct = Number.isFinite(st.contextPct) ? st.contextPct : nativePct;
             const base = st.maxContextTokens > 0
@@ -675,7 +692,9 @@ export function buildCollectExpression() {
             const st = compactStateMap.get(cascadeId) || null;
             const nativePct = readNativeCtxPct(footer);
             let level = '';
-            if (st?.alertLevel === 'danger' || (!st && nativePct !== null && nativePct >= 90)) level = 'danger';
+            if (st?.compacted) {
+              level = '';
+            } else if (st?.alertLevel === 'danger' || (!st && nativePct !== null && nativePct >= 90)) level = 'danger';
             else if (st?.alertLevel === 'warn' || (!st && nativePct !== null && nativePct >= 75)) level = 'warn';
             if (level) btn.setAttribute('data-tuf-level', level);
             else btn.removeAttribute('data-tuf-level');
@@ -771,7 +790,11 @@ export function buildCollectExpression() {
               const key = tb.getAttribute('data-tuf-tb-key');
               if (!key) continue;
               const u = byKey.get(key);
-              if (!u) continue;
+              if (!u) {
+                const stale = tb.firstElementChild?.querySelector('[data-tuf-inline]');
+                if (stale) stale.remove();
+                continue;
+              }
               aliveKeys.add(key);
               const row = tb.firstElementChild;
               if (!row) continue;
@@ -785,7 +808,7 @@ export function buildCollectExpression() {
                 span.setAttribute('data-tuf-inline', key);
               }
               const segs = Array.isArray(u.segments) ? u.segments : null;
-              const hasAlertSeg = Boolean(segs && segs.some((s) => s && (s.tone === 'warn' || s.tone === 'danger')));
+              const hasAlertSeg = Boolean(segs && segs.some((s) => s && (s.tone === 'warn' || s.tone === 'danger' || s.tone === 'ok')));
               const sig = hasAlertSeg
                 ? segs.map((s) => (s?.tone || 'muted') + ':' + String(s?.text || '')).join('|')
                 : 'plain:' + String(u.text || '');
@@ -795,7 +818,7 @@ export function buildCollectExpression() {
                   while (span.firstChild) span.removeChild(span.firstChild);
                   for (const s of segs) {
                     const part = document.createElement('span');
-                    if (s?.tone === 'warn' || s?.tone === 'danger') {
+                    if (s?.tone === 'warn' || s?.tone === 'danger' || s?.tone === 'ok') {
                       part.className = 'tuf-tone-' + s.tone;
                     }
                     part.textContent = String(s?.text || '');

@@ -182,10 +182,8 @@ export function createFooterInjector({ turnStore }) {
           if (enabled) {
             if (Array.isArray(toolbars) && toolbars.length > 0) {
               const updates = turnStore.resolveUpdates(toolbars);
-              if (updates.length > 0) {
-                const count = await evalCdp(t.webSocketDebuggerUrl, buildApplyExpression(updates));
-                rendered += Number(count || 0);
-              }
+              const count = await evalCdp(t.webSocketDebuggerUrl, buildApplyExpression(updates));
+              rendered += Number(count || 0);
             }
           } else {
             await evalCdp(t.webSocketDebuggerUrl, buildClearFootersExpression());

@@ -377,10 +377,12 @@ function buildTurnSummary(userStep, turnSteps, turnIndex, nowMs, tracker = null)
 }
 
 /**
- * 提取 transcript 中全部轮次及全对话累计。
+ * 提取 transcript 中全部普通轮次、压缩节点及全对话累计。
  */
 export function extractAllTurns(steps, nowMs = Date.now()) {
-  if (!Array.isArray(steps) || steps.length === 0) return { turns: [], conv: null };
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return { turns: [], compactTurns: [], compactedAfterLatestTurn: false, lastCompact: null, conv: null };
+  }
 
   const userPositions = [];
   for (let i = 0; i < steps.length; i++) {
@@ -389,15 +391,61 @@ export function extractAllTurns(steps, nowMs = Date.now()) {
       userPositions.push(i);
     }
   }
-  if (userPositions.length === 0) return { turns: [], conv: null };
+  if (userPositions.length === 0) {
+    return { turns: [], compactTurns: [], compactedAfterLatestTurn: false, lastCompact: null, conv: null };
+  }
 
   const tracker = { prevTotalCtx: 0, prevModel: '', prevRespMs: null };
   const turns = [];
+  const compactTurns = [];
+  let compactionCount = 0;
+  let lastPlannerPos = -1;
+  let lastCompactPos = -1;
+
   for (let t = 0; t < userPositions.length; t++) {
     const start = userPositions[t];
     const end = t + 1 < userPositions.length ? userPositions[t + 1] : steps.length;
-    const summary = buildTurnSummary(steps[start], steps.slice(start + 1, end), t, nowMs, tracker);
-    if (summary) turns.push(summary);
+    const userStep = steps[start];
+    const slice = steps.slice(start + 1, end);
+
+    let hasPlanner = false;
+    let checkpointIdx = -1;
+    for (let j = 0; j < slice.length; j++) {
+      const st = slice[j];
+      if (st?.type === 'PLANNER_RESPONSE') {
+        hasPlanner = true;
+        lastPlannerPos = start + 1 + j;
+      } else if (/COMPACT|CHECKPOINT|SUMMARY/i.test(String(st?.type || ''))) {
+        checkpointIdx = start + 1 + j;
+        lastCompactPos = checkpointIdx;
+      }
+    }
+
+    if (hasPlanner) {
+      const summary = buildTurnSummary(userStep, slice, t, nowMs, tracker);
+      if (summary) turns.push(summary);
+    } else if (checkpointIdx >= 0 || isCompactionStep(userStep)) {
+      const cp = checkpointIdx >= 0 ? steps[checkpointIdx] : null;
+      const userMs = parseIsoMs(userStep?.created_at);
+      const cpMs = parseIsoMs(cp?.created_at) ?? userMs;
+      const sec = cpMs !== null ? Math.floor(cpMs / 1000) : (userMs !== null ? Math.floor(userMs / 1000) : null);
+      const userSec = userMs !== null ? Math.floor(userMs / 1000) : sec;
+      const cpInput = Math.max(0, Number(cp?.input_tokens || 0)) + Math.max(0, Number(cp?.cache_read_tokens || 0));
+      const prevTurnCtx = turns.length > 0 ? Math.max(0, Number(turns[turns.length - 1]?.lastContextTokens || 0)) : 0;
+      compactionCount += 1;
+      compactTurns.push({
+        kind: 'compact',
+        turnIndex: t,
+        compactionNumber: compactionCount,
+        turnStartStepIndex: Number.isFinite(Number(userStep?.step_index)) ? Number(userStep.step_index) : start,
+        checkpointStepIndex: Number.isFinite(Number(cp?.step_index)) ? Number(cp.step_index) : checkpointIdx,
+        userCreatedSec: userSec,
+        firstResponseSec: sec,
+        lastResponseSec: sec,
+        preCompactTokens: prevTurnCtx || cpInput,
+        summaryOutputTokens: Math.max(0, Number(cp?.output_tokens || 0)),
+      });
+    }
   }
 
   let convCalls = 0;
@@ -424,8 +472,14 @@ export function extractAllTurns(steps, nowMs = Date.now()) {
     convPerModel[model].outputTokens += out;
   }
 
+  const compactedAfterLatestTurn = lastCompactPos >= 0 && lastCompactPos > lastPlannerPos;
+  const lastCompact = compactTurns.length > 0 ? compactTurns[compactTurns.length - 1] : null;
+
   return {
     turns,
+    compactTurns,
+    compactedAfterLatestTurn,
+    lastCompact,
     conv: convCalls > 0
       ? {
           calls: convCalls,
@@ -792,6 +846,48 @@ export function formatInlineFooterData(usage) {
     lastResponseSec: usage.lastResponseSec,
     userCreatedSec: usage.userCreatedSec,
     turnIndex: usage.turnIndex,
+  };
+}
+
+/**
+ * 生成 `/compact` 压缩完成节点的精简同行显示与悬浮详情（绝不复用上一轮 token 或预警）。
+ */
+export function formatCompactInlineFooterData(compactTurn, { maxContextTokens = 0, totalCompactions = 0 } = {}) {
+  if (!compactTurn) return null;
+  const num = Number(compactTurn.compactionNumber || totalCompactions || 0);
+  const preTokens = Math.max(0, Number(compactTurn.preCompactTokens || 0));
+  const outTokens = Math.max(0, Number(compactTurn.summaryOutputTokens || 0));
+  const maxCtx = Math.max(0, Number(maxContextTokens || 0));
+
+  const segments = [
+    { text: '· ', tone: 'muted' },
+    { text: '已压缩上下文', tone: 'ok' },
+    { text: num > 0 ? ` (第 ${num} 次) · 下轮自动重算` : ' · 下轮自动重算', tone: 'muted' },
+  ];
+  const fullText = segments.map((s) => s.text).join('');
+
+  const rows = [['操作', '上下文压缩 (/compact)', 'ok']];
+  if (num > 0) rows.push(['历史压缩', `第 ${num} 次`]);
+  if (preTokens > 0) {
+    const pct = maxCtx > 0 ? Math.min(100, (preTokens / maxCtx) * 100) : null;
+    const base = maxCtx > 0
+      ? `${fmtTok(preTokens)} / ${fmtTok(maxCtx)}${pct !== null ? ` (${pct.toFixed(1)}%)` : ''}`
+      : fmtTok(preTokens);
+    rows.push(['压缩前上下文', base]);
+  }
+  if (outTokens > 0) rows.push(['摘要输出', `${fmtTok(outTokens)} tokens`]);
+  rows.push(['状态', '已完成压缩，下轮回复时自动重新测算最新上下文', 'ok']);
+
+  return {
+    kind: 'compact',
+    text: fullText,
+    segments,
+    alerts: { context: null, cache: null },
+    tooltipRows: rows,
+    firstResponseSec: compactTurn.firstResponseSec ?? null,
+    lastResponseSec: compactTurn.lastResponseSec ?? null,
+    userCreatedSec: compactTurn.userCreatedSec ?? null,
+    turnIndex: compactTurn.turnIndex ?? 0,
   };
 }
 

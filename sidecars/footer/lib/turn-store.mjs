@@ -10,6 +10,7 @@ import { readConversationDbAllTurns, resolveConversationDbPath } from '../../../
 import {
   computeTurnQuotaUsage,
   extractAllTurns,
+  formatCompactInlineFooterData,
   formatInlineFooterData,
   loadLiveQuotaSnapshot,
   loadPricingModels,
@@ -32,15 +33,17 @@ function safeMtimeMs(filePath) {
 }
 
 /**
- * 为工具栏列表中的某一项匹配最准确的轮次数据。
- * 优先按时间戳区间重叠（tolerance ±15s），其次按 DOM 倒序/正序兜底。
+ * 为工具栏列表中的某一项匹配最准确的轮次或压缩节点数据。
+ * 优先按时间戳区间重叠（tolerance ±15s）；若工具栏带有效时间戳但与所有节点均不重叠，
+ * 绝不掉进 domIdx 兜底错配到上一轮（例如 /compact 压缩完成工具栏）。
  */
 export function matchTurnForToolbar(toolbar, turns, totalToolbars = 0) {
   if (!Array.isArray(turns) || turns.length === 0) return null;
 
   const firstSec = Number(toolbar?.firstSec);
   const lastSec = Number(toolbar?.lastSec);
-  if (Number.isFinite(firstSec) && firstSec > 0 && Number.isFinite(lastSec) && lastSec > 0) {
+  const hasTimestamps = Number.isFinite(firstSec) && firstSec > 0 && Number.isFinite(lastSec) && lastSec > 0;
+  if (hasTimestamps) {
     let best = null;
     let bestScore = -Infinity;
     for (const t of turns) {
@@ -57,18 +60,19 @@ export function matchTurnForToolbar(toolbar, turns, totalToolbars = 0) {
         best = t;
       }
     }
-    if (best && bestScore > -10000) return best;
+    return best && bestScore > -10000 ? best : null;
   }
 
-  // 兜底：若 DOM 工具栏数与轮次数匹配，按索引对应；否则取末尾对齐
+  // 兜底仅在工具栏缺失时间戳时启用，且排除 compact 节点避免错位
+  const normalTurns = turns.filter((t) => t?.kind !== 'compact');
   const domIdx = Number(toolbar?.domIdx);
-  if (Number.isInteger(domIdx) && domIdx >= 0) {
-    if (totalToolbars > 0 && totalToolbars <= turns.length) {
+  if (Number.isInteger(domIdx) && domIdx >= 0 && normalTurns.length > 0) {
+    if (totalToolbars > 0 && totalToolbars <= normalTurns.length) {
       const fromEnd = totalToolbars - 1 - domIdx;
-      const idx = turns.length - 1 - fromEnd;
-      if (idx >= 0 && idx < turns.length) return turns[idx];
+      const idx = normalTurns.length - 1 - fromEnd;
+      if (idx >= 0 && idx < normalTurns.length) return normalTurns[idx];
     }
-    if (domIdx < turns.length) return turns[domIdx];
+    if (domIdx < normalTurns.length) return normalTurns[domIdx];
   }
   return null;
 }
@@ -105,8 +109,10 @@ export function createTurnStore({ homeDir = homedir(), env = process.env } = {})
     }
 
     const steps = readTranscriptTailLines(transcriptPath);
-    const { turns, conv } = extractAllTurns(steps, nowMs);
+    const { turns, compactTurns = [], compactedAfterLatestTurn = false, lastCompact = null, conv } = extractAllTurns(steps, nowMs);
     const dbAll = dbPath ? readConversationDbAllTurns(dbPath) : null;
+    const maxCtxGlobal = dbAll?.maxContextTokens || 0;
+    const totalCompactions = Math.max(Number(dbAll?.compactions || 0), compactTurns.length);
 
     const items = [];
     let latestContext = null;
@@ -127,14 +133,39 @@ export function createTurnStore({ homeDir = homedir(), env = process.env } = {})
           contextPct: usage.contextPct,
           alertLevel: usage.contextAlert?.level || '',
           alertAdvice: usage.contextAlert?.advice || '',
-          compactions: usage.compactions || 0,
+          compactions: Math.max(Number(usage.compactions || 0), totalCompactions),
+          compacted: false,
         };
       }
       const inline = formatInlineFooterData(usage);
       if (inline) items.push(inline);
     }
 
-    if (!latestContext && dbAll && (dbAll.latestContextTokens > 0 || dbAll.maxContextTokens > 0)) {
+    for (const ct of compactTurns) {
+      const compactInline = formatCompactInlineFooterData(ct, {
+        maxContextTokens: latestContext?.maxContextTokens || maxCtxGlobal,
+        totalCompactions,
+      });
+      if (compactInline) items.push(compactInline);
+    }
+    items.sort((a, b) => (a.turnIndex ?? 0) - (b.turnIndex ?? 0));
+
+    const compactedNow = Boolean(dbAll?.compactedAfterLatestTurn || compactedAfterLatestTurn);
+    if (compactedNow) {
+      const preTokens = latestContext?.contextTokens || lastCompact?.preCompactTokens || dbAll?.latestContextTokens || 0;
+      const mt = latestContext?.maxContextTokens || maxCtxGlobal;
+      latestContext = {
+        contextTokens: 0,
+        preCompactTokens: preTokens,
+        maxContextTokens: mt,
+        contextPct: null,
+        preCompactPct: mt > 0 && preTokens > 0 ? Math.min(100, (preTokens / mt) * 100) : null,
+        alertLevel: '',
+        alertAdvice: '',
+        compactions: totalCompactions,
+        compacted: true,
+      };
+    } else if (!latestContext && dbAll && (dbAll.latestContextTokens > 0 || dbAll.maxContextTokens > 0)) {
       const ct = dbAll.latestContextTokens || 0;
       const mt = dbAll.maxContextTokens || 0;
       const pct = mt > 0 && ct > 0 ? Math.min(100, (ct / mt) * 100) : null;
@@ -149,7 +180,8 @@ export function createTurnStore({ homeDir = homedir(), env = process.env } = {})
           : alertLevel === 'warn'
             ? '已达 140k 预警线，建议 /compact 或开新窗'
             : '',
-        compactions: dbAll.compactions || 0,
+        compactions: totalCompactions,
+        compacted: false,
       };
     }
 

@@ -247,8 +247,12 @@ export function readConversationDbAllTurns(dbPath) {
 
     const userRows = db.prepare('SELECT idx FROM steps WHERE step_type = 14 AND status != 11 ORDER BY idx ASC').all();
     const userIndices = userRows.map((r) => Number(r.idx));
-    const compRow = db.prepare('SELECT COUNT(*) AS cnt FROM steps WHERE step_type = 23').get();
+    const compRow = db.prepare('SELECT COUNT(*) AS cnt, MAX(idx) AS maxIdx FROM steps WHERE step_type = 23').get();
     const compactions = Number(compRow?.cnt || 0);
+    const lastCompactionStepIdx = compRow?.maxIdx !== null && compRow?.maxIdx !== undefined ? Number(compRow.maxIdx) : -1;
+    const lastPlannerRow = db.prepare('SELECT MAX(idx) AS maxIdx FROM steps WHERE step_type = 15').get();
+    const lastPlannerStepIdx = lastPlannerRow?.maxIdx !== null && lastPlannerRow?.maxIdx !== undefined ? Number(lastPlannerRow.maxIdx) : -1;
+    const compactedAfterLatestTurn = lastCompactionStepIdx >= 0 && lastCompactionStepIdx > lastPlannerStepIdx;
 
     const rows = db.prepare('SELECT idx, data FROM gen_metadata WHERE length(data) <= ? ORDER BY idx ASC').all(MAX_PB_BYTES);
     const parsed = [];
@@ -280,6 +284,9 @@ export function readConversationDbAllTurns(dbPath) {
 
     return {
       compactions,
+      lastCompactionStepIdx,
+      lastPlannerStepIdx,
+      compactedAfterLatestTurn,
       latestContextTokens: conv.latestContextTokens,
       maxContextTokens: conv.maxContextTokens,
       contextPct: conv.contextPct,

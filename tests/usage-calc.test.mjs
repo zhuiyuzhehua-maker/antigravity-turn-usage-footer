@@ -398,6 +398,60 @@ try {
     assert.equal(store.getLatestContextState('bad id!', nowMs), null);
   });
 
+  test('/compact 后不复用上一轮警告，压缩节点独立显示且解除预警', () => {
+    const store = createTurnStore({ homeDir: tempRoot, env });
+    const cid = 'conv-compact-02';
+    const logDir = join(fakeGemini, 'antigravity', 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    const trFile = join(logDir, 'transcript.jsonl');
+
+    const lines = [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-30T08:15:00Z', content: '干活' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-30T08:16:00Z', model: 'gemini-helium-high', input_tokens: 183_400, cache_read_tokens: 0, output_tokens: 800 }),
+      JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-30T08:26:51Z', content: '/compact' }),
+      JSON.stringify({ step_index: 3, source: 'SYSTEM', type: 'CHECKPOINT', created_at: '2026-12-30T08:26:51Z', input_tokens: 3_100, cache_read_tokens: 183_400, output_tokens: 4_800, content: '# Resuming from a compaction' }),
+    ];
+    writeFileSync(trFile, lines.join('\n'), 'utf8');
+
+    const stAfterCompact = store.getLatestContextState(cid, nowMs);
+    assert.ok(stAfterCompact);
+    assert.equal(stAfterCompact.compacted, true);
+    assert.equal(stAfterCompact.contextTokens, 0);
+    assert.equal(stAfterCompact.preCompactTokens, 183_400);
+    assert.equal(stAfterCompact.alertLevel, '');
+    assert.equal(stAfterCompact.compactions, 1);
+
+    const t0Sec = Math.floor(Date.parse('2026-12-30T08:16:00Z') / 1000);
+    const tcSec = Math.floor(Date.parse('2026-12-30T08:26:51Z') / 1000);
+    const tUnknownSec = Math.floor(Date.parse('2026-12-30T08:35:00Z') / 1000);
+    const updates = store.resolveUpdates([
+      { key: `${cid}:prev`, cascadeId: cid, firstSec: t0Sec, lastSec: t0Sec, domIdx: 0 },
+      { key: `${cid}:compact`, cascadeId: cid, firstSec: tcSec, lastSec: tcSec, domIdx: 1 },
+      { key: `${cid}:unmatched`, cascadeId: cid, firstSec: tUnknownSec, lastSec: tUnknownSec, domIdx: 2 },
+    ], nowMs);
+
+    const uPrev = updates.find((u) => u.key === `${cid}:prev`);
+    const uCompact = updates.find((u) => u.key === `${cid}:compact`);
+    const uUnmatched = updates.find((u) => u.key === `${cid}:unmatched`);
+    assert.ok(uPrev && uPrev.text.includes('建议压缩'));
+    assert.ok(uCompact && uCompact.text.includes('已压缩上下文'));
+    assert.equal(uCompact.text.includes('建议压缩'), false);
+    assert.ok(uCompact.segments.some((s) => s.tone === 'ok'));
+    assert.equal(uUnmatched, undefined, '时间戳不重叠的工具栏不得错配到上一轮');
+
+    // 再发一条新消息后，自动重新测算并解除 compacted 态
+    lines.push(
+      JSON.stringify({ step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-30T08:30:00Z', content: '继续' }),
+      JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', created_at: '2026-12-30T08:30:05Z', model: 'gemini-helium-high', input_tokens: 52_000, cache_read_tokens: 0, output_tokens: 400 }),
+    );
+    writeFileSync(trFile, lines.join('\n'), 'utf8');
+    store.clearCache();
+    const stNextTurn = store.getLatestContextState(cid, nowMs);
+    assert.equal(stNextTurn.compacted, false);
+    assert.equal(stNextTurn.contextTokens, 52_000);
+    assert.equal(stNextTurn.alertLevel, '');
+  });
+
   test('注入脚本安全红线：零 innerHTML 且语法合法', () => {
     const scripts = [
       buildCollectExpression(),
@@ -418,6 +472,8 @@ try {
     assert.ok(collectSrc.includes('[data-mention-menu]'), 'slash 命令菜单需匹配原生 data-mention-menu');
     assert.ok(collectSrc.includes('rowTarget'), '点击需命中内部绑定 onClickCapture 的行元素');
     assert.ok(collectSrc.includes('data-uri^="slashCommand:'), '命令标签检测需匹配原生 data-uri="slashCommand:*"');
+    assert.ok(collectSrc.includes('st?.compacted'), '压缩按钮需识别 compacted 状态并解除预警');
+    assert.ok(collectSrc.includes('tuf-tone-ok'), '页脚需支持已压缩绿色状态样式');
   });
 
   console.log(`\nSUMMARY: ${passed}/${passed} passed, 0 failed`);
